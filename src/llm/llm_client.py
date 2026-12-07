@@ -4,14 +4,16 @@ src/llm/llm_client.py
 **Claude 를 부르는 공통 부품.** 배치(llm_arrange)와 글쓰기(llm_write)가 같이 쓴다 —
 설정 · LLMError · 모드(real/fake) · 키 읽기 · SDK 호출 · 호출 기록.
 
-2026-10-15 에 llm_plan.py 에서 떼어 냈다 (#35). 배치와 글쓰기로 나뉘자, 글쓰기가 배치
-파일에서 호출 부품을 가져다 쓰는 모양이 되어서다. 지시문·입력·검사는 단계마다 제 파일에 있다.
+배치 파일에 두면 글쓰기가 배치 파일에서 호출 부품을 가져다 쓰는 모양이 되어 따로 뗐다.
+지시문·입력·검사는 단계마다 제 파일에 있다.
 """
 
 from __future__ import annotations
 
 import os
 import time
+
+from langfuse import get_client
 
 from src.llm import calllog
 from src.paths import REPO_ROOT
@@ -82,45 +84,74 @@ def call_and_record(
     output_format,
     timeout: int,
     request: dict,
+    max_retries: int = CLAUDE_MAX_RETRIES,
 ):
     """
     Claude 를 1회 부르고 호출 기록을 남긴다. [비용 발생]
 
     배치와 글쓰기(llm_write)가 같이 쓴다 — 기록·비용 계산이 두 벌로 갈라지지 않게.
     request 는 기록에 남길 입력이다 (모델에게 보내는 것은 system · payload).
+    max_retries 는 방문 불가 판정(closed_judge)만 0 으로 바꾼다 — 작업 상한에 남은 시간이 짧다.
     """
+    # 파일 맨 위가 아니라 여기서 불러온다 — 실제로 부를 때만 SDK 가 올라오고,
+    # 가짜 모드 서버와 테스트는 아예 불러오지 않는다 (불러오기 0.3초쯤, 10-27 측정)
     import anthropic
 
     client = anthropic.Anthropic(
         api_key=load_api_key(ANTHROPIC_KEY_VAR),
         timeout=timeout,
-        max_retries=CLAUDE_MAX_RETRIES,
+        max_retries=max_retries,
     )
 
-    started = time.monotonic()
-    try:
-        response = claude_call(client, model, system, payload, output_format)
-    except LLMError as exc:
+    # 메시지 목록으로 넘긴다 — dict 로 넘기면 mask 의 칸 이름 규칙(payload 등)에 걸려 줄어든다
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": payload},
+    ]
+    with get_client().start_as_current_observation(
+        name="claude", as_type="generation", model=model, input=messages
+    ) as generation:
+        started = time.monotonic()
+        try:
+            response = claude_call(client, model, system, payload, output_format)
+        except LLMError as exc:
+            calllog.record(
+                model,
+                request,
+                mode="llm",
+                error=str(exc),
+                elapsed=time.monotonic() - started,
+            )
+            generation.update(level="ERROR", status_message=str(exc))
+            raise
+
+        usage = response.usage
+        cost_parts = calllog.claude_cost_parts(
+            model, usage.input_tokens, usage.output_tokens
+        )
+        cost = None
+        if cost_parts is not None:
+            cost = cost_parts["total"]
+        calllog.add_run_cost(cost_parts)
+        calllog.add_run_usage(usage.input_tokens, usage.output_tokens)
+        # 랭퓨즈에도 문자열로 넘긴다 — 객체는 SDK 가 dict 로 바꾼 뒤 mask 에 넘겨, 응답의
+        # reasons 같은 칸이 노드 기록 규칙에 걸려 "N개" 로 줄어든다
+        response_text = response.parsed_output.model_dump_json()
         calllog.record(
             model,
             request,
             mode="llm",
-            error=str(exc),
+            response_text=response_text,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cost=cost,
             elapsed=time.monotonic() - started,
         )
-        raise
-
-    usage = response.usage
-    calllog.record(
-        model,
-        request,
-        mode="llm",
-        response_text=response.parsed_output.model_dump_json(),
-        input_tokens=usage.input_tokens,
-        output_tokens=usage.output_tokens,
-        cost=calllog.claude_cost(model, usage.input_tokens, usage.output_tokens),
-        elapsed=time.monotonic() - started,
-    )
+        generation.update(
+            output=response_text,
+            usage_details={"input": usage.input_tokens, "output": usage.output_tokens},
+            cost_details=cost_parts,
+        )
 
     return response.parsed_output
 
@@ -141,12 +172,11 @@ def load_api_key(key_var: str) -> str:
     python-dotenv 를 쓰지 않는 이유는 의존성이 하나 더 늘어서다. 형식이 단순해 직접 읽는
     편이 낫다.
     """
-    # 환경변수
     from_env = os.environ.get(key_var, "").strip()
     if from_env:
         return from_env
 
-    if not ENV_PATH.exists():  # .env 파일이 없으면
+    if not ENV_PATH.exists():
         raise LLMError(f"환경변수 {key_var} 도 {ENV_PATH} 도 없습니다.")
 
     for line in ENV_PATH.read_text(encoding="utf-8").splitlines():

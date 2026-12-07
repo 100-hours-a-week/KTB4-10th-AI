@@ -11,9 +11,9 @@ from __future__ import annotations
 import collections
 from datetime import timedelta
 
-from src import dates
+from src import dates, logs
 from src.engine import data, distance
-from src.llm import llm_arrange, llm_regenerate, llm_write
+from src.llm import closed_judge, llm_arrange, llm_regenerate, llm_write
 from src.models import (
     Candidate,
     Coordinates,
@@ -28,7 +28,7 @@ from src.models import (
     TripSummary,
 )
 
-# 여행스타일이 v0에 영향을 주는 곳은 여기뿐이다.
+# 여행스타일로 하루 장소 수를 정한다. 글 쪽 반영은 trip_conditions 로 모델에 간다.
 PER_DAY_BY_STYLE = {"RELAXING": 3, "TIME_EFFICIENCY": 5}
 DEFAULT_PER_DAY = 4
 
@@ -185,8 +185,8 @@ def find_events(state: GraphState) -> dict:
     여행 기간과 겹치는 행사. 관심사에 맞는 것을 앞에 두되, **거르지는 않는다** —
     그 기간에만 있는 것이라 놓치면 아깝다. 0건은 실패가 아니다.
 
-    plan 노드가 이 목록을 앞에서부터 날짜에 배정하므로, 자리가 모자랄 때
-    관심사 쪽이 살아남는다. 장소(find_places)의 "맞는 것 먼저, 모자라면 채움"과 같은 방식이다.
+    arrange 가 행사를 이 순서대로 장소보다 앞에 두고 넘긴다 — 관심사 쪽을 먼저 보라는
+    힌트일 뿐 보장은 아니다. 장소(find_places)의 "맞는 것 먼저, 모자라면 채움"과 같은 방식이다.
     """
     wanted = set(state["wanted_lcls2"])
 
@@ -197,6 +197,41 @@ def find_events(state: GraphState) -> dict:
     )
 
     return {"events": events}
+
+
+# ============================================================
+# 3-1. filter_closed — 방문할 수 없는 곳을 배치 전에 뺀다 (#74)
+# ============================================================
+
+
+def filter_closed(state: GraphState) -> dict:
+    """
+    전체 불가는 빼고, 일부 제한은 안내(notice)를 붙인다. 판정이 없는 곳은 그대로 둔다.
+    재생성은 처음 작업이 걸러 둔 후보를 받으므로 다시 판정하지 않는다.
+    """
+    if "feedback" in state:
+        return {}
+
+    places = state["places"]
+    events = state["events"]
+    verdicts = closed_judge.judge_all(events + places)
+
+    kept_places = _apply_verdicts(places, verdicts)
+    kept_events = _apply_verdicts(events, verdicts)
+    removed = len(places) + len(events) - len(kept_places) - len(kept_events)
+    logs.write("INFO", "closed_filter", judged=len(verdicts), removed=removed)
+    return {"places": kept_places, "events": kept_events}
+
+
+def _apply_verdicts(candidates: list[Candidate], verdicts: dict) -> list[Candidate]:
+    kept = []
+    for candidate in candidates:
+        verdict = verdicts.get(candidate.content_id)
+        if verdict is None or verdict.status == "상관없음":
+            kept.append(candidate)
+        elif verdict.status == "일부 제한":
+            kept.append(candidate.model_copy(update={"notice": verdict.evidence}))
+    return kept
 
 
 # ============================================================
@@ -283,11 +318,15 @@ def write(state: GraphState) -> dict:
 
     day_summaries = {day.day: day.summary for day in draft.days}
     reasons = {reason.content_id: reason.reason for reason in draft.reasons}
+    overview_summaries = {
+        reason.content_id: reason.overview_summary for reason in draft.reasons
+    }
     return {
         "title": draft.title,
         "intro": draft.intro,
         "day_summaries": day_summaries,
         "reasons": reasons,
+        "overview_summaries": overview_summaries,
     }
 
 
@@ -366,7 +405,7 @@ def plan_from_itinerary(itinerary: Itinerary) -> list[PlanItem]:
 
 
 def _to_planned_place(
-    item: PlanItem, candidate: Candidate, reason: str
+    item: PlanItem, candidate: Candidate, reason: str, overview_summary: str
 ) -> PlannedPlace:
     """배치값·추천 이유와 우리 사실 데이터를 한 건으로 합친다. 출력 필드가 늘면 고칠 곳."""
     coordinates = None
@@ -374,11 +413,12 @@ def _to_planned_place(
         coordinates = Coordinates(lat=candidate.lat, lng=candidate.lng)
 
     return PlannedPlace(
-        # LLM이 정한 것
+        # arrange·write 가 정한 것 (order 는 number_by_time 이 시각으로 매김)
         order=item.order,
         start_time=item.start_time,
         duration_minutes=item.duration_minutes,
         recommend_reason=reason,
+        overview_summary=overview_summary,
         # 우리가 갖고 있던 것 — LLM을 거치지 않는다
         content_id=candidate.content_id,
         name=candidate.name,
@@ -462,7 +502,9 @@ def build(state: GraphState) -> dict:
     for item in sorted(state["plan"], key=lambda i: (i.day, i.order)):
         candidate = by_id[item.content_id]
         reason = state["reasons"][item.content_id]
-        days.setdefault(item.day, []).append(_to_planned_place(item, candidate, reason))
+        overview_summary = state["overview_summaries"][item.content_id]
+        planned = _to_planned_place(item, candidate, reason, overview_summary)
+        days.setdefault(item.day, []).append(planned)
 
     day_summaries = state["day_summaries"]
     itinerary = [

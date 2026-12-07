@@ -2,15 +2,10 @@
 src/llm/calllog.py
 
 모델을 부른 기록과, 서버가 받은 생성 요청 하나의 기록을 남긴다. 호출 자체는 여기 없다
-(llm_client.py 가 한다). 둘은 SAVE_MODE 하나로 함께 켜고 끈다 — 셋(요청·LLM 응답·최종 응답)이
-같이 있어야 "왜 이렇게 나왔나"를 볼 수 있다.
+(llm_client · vllm_client 가 한다). 둘은 SAVE_MODE 하나로 함께 켜고 끈다 —
+셋(요청·LLM 응답·최종 응답)이 같이 있어야 "왜 이렇게 나왔나"를 볼 수 있다.
 
-파일로 남기는 이유는 둘이다 — 무료 등급에도 분당·일일 한도가 있어 "오늘 몇 번
-불렀나"가 스크롤에 밀리면 안 되고, "왜 이렇게 짰지"를 나중에 보려면 **그때 준 후보**와
-**그때 받은 답**이 같이 있어야 한다.
-
-갈라낸 이유: 날짜 배정 경로가 둘이던 때(llm.plan_days · llm_plan.plan_all, 2026-09-27 에
-하나로 줄였다) 기록하는 일이 한쪽 파일 안에 있어서, 다른 쪽이 밑줄 함수를 가져다 썼다.
+갈라낸 이유: Claude 호출(llm_client)과 vLLM 호출(vllm_client)이 같은 기록을 남긴다.
 """
 
 from __future__ import annotations
@@ -19,10 +14,10 @@ import json
 import os
 import re
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 
-from src import logs
+from src import dates, logs
 from src.paths import REPO_ROOT
 
 OUT_DIR = REPO_ROOT / "_out"  # 산출물은 전부 여기 아래. 커밋되지 않는다
@@ -50,8 +45,7 @@ SAVE_VAR = "SAVE_MODE"
 # 노드 안에서 ContextVar 에 새 값을 넣으면 복사본에만 들어가 그래프 밖에서는 안 보였다
 # (2026-09-28 실호출에서 "호출 기록: 없음" 으로 찍혔다). 상자는 복사돼도 **같은 상자**를
 # 가리키므로, 밖에서 start_run() 으로 상자를 만들어 두면 노드가 넣은 값이 밖에서 보인다.
-_CURRENT_RUN: ContextVar[dict | None] = ContextVar("v0_current_run", default=None)
-KST = timezone(timedelta(hours=9))
+_CURRENT_RUN: ContextVar[dict | None] = ContextVar("current_run", default=None)
 
 
 # 모델별 백만 토큰당 (입력, 출력) 요금 USD. 2026-09-25 공식 문서 기준.
@@ -62,12 +56,22 @@ CLAUDE_PRICING = {
     "claude-opus-5-5": (4, 20),
     "claude-sonnet-5": (2, 10),
     "claude-haiku-4-5": (1, 5),
+    # 방문 불가 판정(filter_closed)이 쓴다. 입력 10만 토큰 이하 구간의 요금 (2026-11-03)
+    "claude-haiku-5-5": (0.10, 0.50),
 }
 
+# Haiku 5.5 는 한 번에 보낸 입력이 이보다 크면 입력·출력 단가가 다 5배다.
+# 요금표는 한 구간만 담으므로 넘으면 비용을 비운다 — 판정 묶음(50곳)은 3만 남짓이라 넘지 않는다
+HAIKU_5_5_TIER_INPUT = 100_000
 
-def claude_cost(model: str, input_tokens: int, output_tokens: int) -> float | None:
+
+def claude_cost_parts(
+    model: str, input_tokens: int, output_tokens: int
+) -> dict[str, float] | None:
     """
-    호출 한 건의 대략 비용. 요금표에 없는 모델이면 **None**.
+    호출 한 건의 대략 비용을 입력·출력·합계로. 요금표에 없는 모델이면 **None**.
+    키 이름은 랭퓨즈 cost_details 와 같다 — 그대로 넘긴다.
+    Haiku 5.5 의 입력이 HAIKU_5_5_TIER_INPUT 을 넘어도 None (요금이 다른 구간).
 
     모르는 모델에 아무 요금이나 곱하지 않는 이유: 나중에 기록을 합산할 때
     틀린 숫자가 섞이면 비어 있는 것보다 나쁘다. 비어 있으면 눈에 띄지만
@@ -76,12 +80,17 @@ def claude_cost(model: str, input_tokens: int, output_tokens: int) -> float | No
     price = CLAUDE_PRICING.get(model)
     if price is None:
         return None
+    if model == "claude-haiku-5-5" and input_tokens > HAIKU_5_5_TIER_INPUT:
+        return None
 
     input_per_mtok, output_per_mtok = price
-    return (
-        input_tokens * input_per_mtok / 1_000_000
-        + output_tokens * output_per_mtok / 1_000_000
-    )
+    input_cost = input_tokens * input_per_mtok / 1_000_000
+    output_cost = output_tokens * output_per_mtok / 1_000_000
+    return {
+        "input": input_cost,
+        "output": output_cost,
+        "total": input_cost + output_cost,
+    }
 
 
 def _readable(response_text: str | None) -> object:
@@ -155,7 +164,7 @@ def record(
     2026-09-27 에 code 경로를 지워 지금은 늘 "llm" 이다. 칸을 지우지 않는 이유는
     이전 기록과 같은 모양으로 이어 읽기 위해서다.
 
-    elapsed 는 호출 한 건에 걸린 초다. 서버의 워커 수(jobs.MAX_CONCURRENCY)를 정할
+    elapsed 는 호출 한 건에 걸린 초다. 서버의 워커 수(JOB_WORKERS)를 정할
     근거가 이것뿐인데, 예전에는 기록에 없어서 매번 손으로 재야 했다.
     **2026-09-27 에 추가했다 — 그 이전 기록에는 이 칸이 없다.**
     """
@@ -167,7 +176,7 @@ def record(
         )
         return
 
-    now = datetime.now(KST)
+    now = datetime.now(dates.KST)
     provider = model.split("-")[0]
     path = _unique_path(CALL_DIR, f"{now:%y%m%d-%H%M%S}-{provider}")
     filename = path.name
@@ -233,7 +242,7 @@ def record_generation(
     # request_id 는 백엔드가 정한다 (계약 형식은 "123-0"). 경로 문자가 섞여도 폴더 밖에 쓰지 않게
     safe_id = re.sub(r"[^\w-]", "_", request_id)
     path = _unique_path(GENERATION_DIR, f"{accepted_at:%y%m%d-%H%M%S}-{safe_id}")
-    finished_at = datetime.now(KST)
+    finished_at = datetime.now(dates.KST)
 
     detail = {
         "request_id": request_id,
@@ -255,7 +264,57 @@ def start_run() -> None:
     안 부르면 call_files() 가 늘 빈 목록이다 — 기록 파일은 그대로 남고, 결과와
     잇는 이름표만 빠진다. 서버는 작업마다 부른다 (generations/ 기록에 이름을 적으려고).
     """
-    _CURRENT_RUN.set({"call_files": []})
+    _CURRENT_RUN.set({"call_files": [], "costs": [], "usages": []})
+
+
+def add_run_cost(cost_parts: dict[str, float] | None) -> None:
+    """
+    호출 한 건의 비용을 이 실행 흐름의 상자에 붙인다. 랭퓨즈에 일정 하나의 비용을 달려고.
+
+    숫자에 바로 더하지 않고 목록에 붙인다 — 판정은 여러 실에서 동시에 부르는데,
+    목록 붙이기는 동시에 해도 빠지지 않는다.
+    """
+    run = _CURRENT_RUN.get()
+    if run is None or cost_parts is None:
+        return
+    run["costs"].append(cost_parts)
+
+
+def run_cost() -> dict[str, float]:
+    """이 실행 흐름에서 나간 호출의 비용 합. 비용을 모르는 호출(vLLM 등)은 빠진다."""
+    total = {"input": 0.0, "output": 0.0, "total": 0.0}
+    run = _CURRENT_RUN.get()
+    if run is None:
+        return total
+    for cost_parts in run["costs"]:
+        for key in total:
+            total[key] += cost_parts[key]
+    return total
+
+
+def add_run_usage(input_tokens: int | None, output_tokens: int | None) -> None:
+    """
+    호출 한 건의 토큰을 이 실행 흐름의 상자에 붙인다. 랭퓨즈에 일정 하나의 토큰을 달려고.
+
+    비용과 따로 모은다 — vLLM 은 비용이 없어도 토큰은 있다.
+    """
+    run = _CURRENT_RUN.get()
+    if run is None or input_tokens is None or output_tokens is None:
+        return
+    run["usages"].append({"input": input_tokens, "output": output_tokens})
+
+
+def run_usage() -> dict[str, int]:
+    """이 실행 흐름에서 나간 호출의 토큰 합. 토큰을 모르는 호출은 빠진다."""
+    total = {"input": 0, "output": 0, "total": 0}
+    run = _CURRENT_RUN.get()
+    if run is None:
+        return total
+    for usage in run["usages"]:
+        total["input"] += usage["input"]
+        total["output"] += usage["output"]
+    total["total"] = total["input"] + total["output"]
+    return total
 
 
 def _remember(path: str) -> None:

@@ -28,6 +28,7 @@ class TripRequest(BaseModel):
     people_count: int = 1
     detail_codes: list[str] = []  # user_category_enum.csv 의 DETAIL 코드
     travel_styles: list[str] = []  # TRAVEL_STYLE 코드
+    user_request: Optional[str] = None  # 사용자가 글로 쓴 요구사항. 배치만 본다
 
 
 class Candidate(BaseModel):
@@ -58,6 +59,10 @@ class Candidate(BaseModel):
     # 장소 소개글. 백엔드가 보낸다. 글쓰기(write)에만 넣고 배치(arrange)에는 넣지 않는다 —
     # 후보 전부에 붙이면 입력이 몇 배가 된다. 없는 곳도 있어 비어도 된다
     overview: str = ""
+
+    # 방문 불가 판정(filter_closed)이 「일부 제한」으로 본 곳의 안내 — 판정 근거가 된 소개글 문장.
+    # 글쓰기(Claude)에만 넣는다. 판정 전이거나 제한이 없으면 비어 있다
+    notice: str = ""
 
 
 class PlanItem(BaseModel):
@@ -109,8 +114,6 @@ class DayPlanDraft(BaseModel):
     구조화 출력에 넘길 스키마라 최상위가 객체여야 해서 한 겹 감쌌다.
     PlanDraftItem 이 content_id 만 받도록 돼 있으므로, "사실 데이터는 모델을 거치지
     않는다"는 규칙이 프롬프트가 아니라 **스키마로** 강제된다.
-
-    제목·소개·하루 요약은 2026-10-15 에 WriterDraft 로 옮겼다 (#35).
     """
 
     items: list[PlanDraftItem]
@@ -134,17 +137,56 @@ class Reason(BaseModel):
     reason: str
 
 
+class SummaryAndReason(BaseModel):
+    """
+    Claude 글쓰기의 장소 하나. 소개글 요약을 먼저, 추천 이유를 마지막에 쓰게 한다 —
+    모델은 칸 순서대로 쓰므로 이유가 방금 쓴 요약에서 근거를 가져온다 (2026-10-31).
+    """
+
+    content_id: str
+    overview_summary: str  # overview 가 비면 ""
+    reason: str
+
+
 class WriterDraft(BaseModel):
     """
     글쓰기(write) 응답. 배치가 끝난 일정을 받아 문구만 쓴다.
 
-    모양을 자체 모델 학습 데이터(samples/open_model/label_inputs_v7.jsonl)의 출력과
-    같게 둔다 — write 를 자체 모델로 바꿀 때 받는 쪽을 고치지 않으려고.
+    vLLM 은 V7WriterDraft 로 받아 이 모양으로 맞춘다 (llm_write._vllm_write_all).
     기본값이 없는 이유는 빠뜨린 칸이 빈 값으로 나가지 않고 검증에서 멈추게 하려는 것.
     """
 
     title: str  # 가이드북 제목. 계약 상한 15자
     intro: str  # 여행 하나를 한 문장으로. 계약의 result.summary 자리
+    days: list[DayDraft]
+    reasons: list[SummaryAndReason]
+
+
+class DayWriterDraft(BaseModel):
+    """
+    날짜별로 나눠 쓸 때 하루치 답 (src/llm/write_by_day.py). 일차 번호는 부르는 쪽이
+    알고 있어 받지 않는다 — 받으면 '어느 쪽이 맞나'가 생긴다.
+    """
+
+    summary: str
+    reasons: list[SummaryAndReason]
+
+
+class CoverDraft(BaseModel):
+    """날짜별로 나눠 쓸 때 표지 답 — 제목과 여행 소개."""
+
+    title: str
+    intro: str
+
+
+class V7WriterDraft(BaseModel):
+    """
+    vLLM(자체 모델) 글쓰기 응답. 학습 데이터(samples/open_model/label_inputs_v7.jsonl)의
+    출력 모양 그대로 — 요약 칸이 없다. 학습 때 보지 못한 칸을 시키지 않으려고 따로 둔다.
+    """
+
+    title: str
+    intro: str
     days: list[DayDraft]
     reasons: list[Reason]
 
@@ -172,6 +214,8 @@ class PlannedPlace(BaseModel):
     # pick(interest/filler/event)은 응답에 넣지 않는다 — 후보를 고르는 내부 근거이지
     # 백엔드가 알아야 할 값이 아니다. Candidate.pick 은 그대로 두고 여기서만 뺀다.
     recommend_reason: str
+    # 소개글 요약 — 가이드북에만 싣는다. 백엔드 응답 JSON 에는 넣지 않는다 (2026-10-31)
+    overview_summary: str = ""
     event_end_date: Optional[str] = None
 
     # 직전 장소에서 여기까지의 **직선** 거리. 그날 첫 장소는 None.
@@ -211,7 +255,7 @@ class TripSummary(BaseModel):
 
 
 class Itinerary(BaseModel):
-    """v0의 최종 산출물."""
+    """엔진(graph.run)의 최종 산출물."""
 
     summary: TripSummary
     itinerary: list[ItineraryDay]
@@ -269,5 +313,6 @@ class GraphState(TypedDict, total=False):
     intro: str
     day_summaries: dict[int, str]  # 일차 → 그날 요약
     reasons: dict[str, str]  # content_id → 추천 이유
+    overview_summaries: dict[str, str]  # content_id → 소개글 요약
 
     result: Itinerary  # build

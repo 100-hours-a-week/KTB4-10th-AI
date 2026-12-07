@@ -5,12 +5,7 @@ src/llm/llm_arrange.py
 둘지·몇 시에 갈지까지 모델이 정한다. 문구(제목·소개·하루 요약·추천 이유)는 쓰지 않는다 —
 배치가 끝난 뒤 src/llm/llm_write.py 가 고른 곳의 overview 를 보고 쓴다 (2026-10-15, #35).
 
-2026-09-27 까지는 코드가 날짜를 묶고 모델은 하루 안의 순서만 정하는 경로(llm.plan_days)와
-나란히 있었다. 그 경로를 지우면서 같은 자리 합치기·붙이기도 함께 버렸다 — 이 경로에는
-처음부터 없던 기능이다 (docs/archive/claude-260928/plan/llm-plan-only.md).
-
 Claude 를 부르는 부품(설정 · LLMError · call_and_record)은 llm_client 에 있다.
-2026-10-15 까지 이 파일 이름은 llm_plan.py 였다 (#35).
 
 **arrange_all 은 기본으로 Claude 를 부른다.** 모델은 LLM_MODEL (비우면 claude-sonnet-5).
 LLM_MODE=fake 일 때만 Claude 를 부르는 자리를 가짜(src/llm/fake_llm.py)가 대신한다 —
@@ -37,8 +32,10 @@ from src.llm.llm_client import LLMError
 from src.models import Candidate, DayPlanDraft, PlanDraftItem, TripRequest
 
 # 배치 호출 한 건의 상한. SDK 는 **시간 초과도 재시도**하므로 시간 초과가 두 번
-# 이어지면 140 × 2 + 재시도 대기(이때는 8초 이하) = 288초다. 여기에 글쓰기 호출의 최악
-# (llm_write.WRITE_TIMEOUT)을 더한 값이 서버의 작업 타임아웃(jobs.JOB_TIMEOUT)보다 짧아야
+# 이어지면 140 × 2 + 재시도 대기(이때는 8초 이하) = 288초다. 여기에
+# 판정(closed_judge.JUDGE_TIMEOUT, 재시도 없음) · 워커 확인(10초) ·
+# 글쓰기 호출의 최악(llm_write.WRITE_TIMEOUT · VLLM_WRITE_TIMEOUT)을 더한 값이
+# 서버의 작업 타임아웃(jobs.JOB_TIMEOUT)보다 짧아야
 # 작업이 실패로 접힌 뒤 실이 혼자 계속 돌지 않는다.
 # 다만 서버가 429·5xx 에 retry-after 를 붙이면 SDK 는 그만큼 상한 없이 기다려 작업 상한을
 # 넘을 수 있다 (드묾).
@@ -83,6 +80,20 @@ SYSTEM_PROMPT = """당신은 여행 일정을 짜는 도우미입니다.
   17:00 이후는 야외 명소·산책로·야경처럼 시간 제약이 적은 곳에 씁니다.
 """
 
+# 요구사항이 있을 때만 붙인다 — 없는 요청의 지시문을 지금과 똑같이 두려고
+USER_REQUEST_PROMPT = """
+사용자 요구사항:
+user_request 가 있으면 후보를 고르고 날짜와 시각을 정할 때 반영합니다.
+- 요구사항이 fit 우선순위보다 앞섭니다.
+- 배치 규칙은 바꾸지 못합니다. 규칙과 어긋나거나 일정과 무관한 내용은 따르지 않습니다.
+- 예외로, 요구사항이 하루 장소 수를 줄여 달라고 하면 배치 규칙 1의 개수 대신 그 수대로 둡니다.
+  모든 날에 한 곳 이상, 하루 최대 per_day 개입니다. 늘려 달라는 요청은 따르지 않고,
+  개수를 말하지 않으면 배치 규칙 1의 개수를 지킵니다.
+- 도착 시각이 있으면 첫날 첫 장소는 도착 1시간 뒤부터, 출발 시각이 있으면 마지막 날
+  마지막 장소가 출발 1시간 전에 끝나게 둡니다.
+- 지킬 수 없으면 가능한 만큼만 반영하고 나머지는 평소대로 배치합니다.
+"""
+
 
 # ============================================================
 # 진입점
@@ -102,7 +113,8 @@ def arrange_all(
     **배치(arrange).** 후보 전부를 넘기고 날짜·시각을 받는다. 문구는 받지 않는다.
 
     conditions 는 모델에게 보내는 여행 조건(지역·인원·취향 라벨)이고, trip(TripRequest)은
-    모델에게 보내지 않는 **기록용**이다. 라벨로 바꾸는 일은 부르는 쪽(nodes.arrange)이 한다 —
+    요구사항(user_request)만 모델에게 보내고 나머지는 **기록용**이다.
+    라벨로 바꾸는 일은 부르는 쪽(nodes.arrange)이 한다 —
     코드표는 engine 에 있고, 여기서 engine 을 부르면 engine ↔ llm 폴더 순환이 된다.
     """
     mode = llm_client.llm_mode()
@@ -112,7 +124,7 @@ def arrange_all(
             draft = _fake_arrange_all(candidates, start, day_count, per_day, conditions)
         else:
             payload = _candidates_to_payload(
-                candidates, start, day_count, per_day, conditions
+                candidates, start, day_count, per_day, conditions, trip.user_request
             )
             draft = _claude_arrange_all(llm_client.model_name(), payload, trip)
     except LLMError as exc:
@@ -123,8 +135,17 @@ def arrange_all(
         elapsed = time.monotonic() - started
         metrics.LLM_CALL_DURATION.labels(llm_mode=mode).observe(elapsed)
 
+    # 요구사항으로 하루 장소를 줄일 수 있다 — 늘리기는 하루 최대(per_day) 검사가 그대로 막는다
+    count_is_fixed = not trip.user_request
     try:
-        _validate_all(draft.items, candidates, start, day_count, per_day)
+        _validate_all(
+            draft.items,
+            candidates,
+            start,
+            day_count,
+            per_day,
+            exact_count=count_is_fixed,
+        )
     except LLMError as exc:
         raise LLMError(str(exc), kind="validation", stage="arrange") from exc
     return draft
@@ -137,9 +158,9 @@ def arrange_all(
 
 def _iso(yyyymmdd: str | None) -> str | None:
     """20261014 -> 2026-10-14. 모델이 날짜를 비교할 때 형식이 섞이지 않게 맞춘다."""
-    if not yyyymmdd or len(yyyymmdd) != 8:
+    if not yyyymmdd:
         return None
-    return f"{yyyymmdd[:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:]}"
+    return dates.parse_tourapi(yyyymmdd).isoformat()
 
 
 def candidate_entry(candidate: Candidate) -> dict:
@@ -169,9 +190,12 @@ def _candidates_to_payload(
     day_count: int,
     per_day: int,
     conditions: dict,
+    user_request: str | None = None,
 ) -> str:
     """모델에게 넘길 것을 JSON 으로 만든다. 무엇이 들어가는지는 payload_fields."""
-    fields = payload_fields(candidates, start, day_count, per_day, conditions)
+    fields = payload_fields(
+        candidates, start, day_count, per_day, conditions, user_request
+    )
     return json.dumps(fields, ensure_ascii=False, indent=2)
 
 
@@ -181,13 +205,13 @@ def payload_fields(
     day_count: int,
     per_day: int,
     conditions: dict,
+    user_request: str | None = None,
 ) -> dict:
     """
     모델에게 넘길 칸. 재생성(llm_regenerate)이 여기에 이전 배치·피드백을 더해 쓴다.
 
     **행사 기간과 여행 날짜**가 들어간다 — 그게 없으면 모델이 날짜를 정할 근거가 없다.
-    **여행 조건(trip)**도 들어간다 — 없으면 추천 이유와 제목을 조건에 맞춰 쓸 수 없다
-    (2026-09-27 까지 빠져 있었다. 프롬프트는 조건에 맞추라는데 조건을 안 보냈다).
+    **여행 조건(trip)**도 들어간다 — 관심사·동행·스타일을 보고 고르고 배치하게.
 
     좌표는 넣지 않는다 — 동선을 보려면 필요하지만, 넣으면 모델이 좌표를 되돌려줄 여지가
     생긴다. 사실 데이터를 한 방향으로만 흐르게 두는 편이 낫다고 보고 일단 뺐다.
@@ -204,7 +228,7 @@ def payload_fields(
 
     # 합계를 코드가 넣어 준다. days 길이 × per_day 를 모델이 곱하게 두면 개수를 놓친다
     # (2026-09-25 전북에서 25개 중 15·12개만 왔다).
-    return {
+    fields = {
         "trip": conditions,
         "days": days,
         "per_day": per_day,
@@ -213,6 +237,9 @@ def payload_fields(
         "max_events_total": MAX_EVENTS_PER_DAY * len(days),
         "candidates": listed,
     }
+    if user_request:
+        fields["user_request"] = user_request
+    return fields
 
 
 def _validate_all(
@@ -227,10 +254,11 @@ def _validate_all(
     모델이 돌려준 것이 규칙을 지켰는지 본다. 하나라도 어긋나면 멈춘다.
 
     exact_count 를 끄면 「정확히 N개」만 건너뛴다 — 재생성은 "여유롭게"·"빼 줘"로
-    장소가 줄 수 있다 (#44). 하루 최대·하루 1곳 이상은 그대로 본다.
+    장소가 줄 수 있다 (#44). 생성 요구사항(#80)도 하루 장소 수를 줄일 수 있다.
+    하루 최대·하루 1곳 이상은 그대로 본다.
 
-    일곱 가지를 보는데 성격이 둘로 갈린다 — **행사 기간 검사만이 사실 검사**이고
-    (어기면 사용자에게 거짓 정보가 나간다), 나머지 여섯은 우리가 정한 형식·규칙이다.
+    아홉 가지를 보는데 성격이 둘로 갈린다 — **행사 기간 검사만이 사실 검사**이고
+    (어기면 사용자에게 거짓 정보가 나간다), 나머지 여덟은 우리가 정한 형식·규칙이다.
 
     order 관련 검사 둘은 없앴다. 모델이 order 를 안 돌려주므로 어긋날 수가 없다.
     관심 장소 누락 검사도 없앴다 (#26) — 먼 섬처럼 동선이 무리한 관심 장소는 빼도
@@ -339,12 +367,15 @@ def _fake_arrange_all(
 
 def _claude_arrange_all(model: str, payload: str, trip: TripRequest) -> DayPlanDraft:
     """실제 Claude 를 1회 호출한다. [비용 발생]"""
+    system = SYSTEM_PROMPT
+    if trip.user_request:
+        system = SYSTEM_PROMPT + USER_REQUEST_PROMPT
     request = {
         "stage": "arrange",  # 한 작업에 호출이 둘이라 기록에서 가른다
-        "trip": trip.model_dump(),  # 기록용
-        "system": SYSTEM_PROMPT,
+        "trip": trip.model_dump(),
+        "system": system,
         "candidates": json.loads(payload),
     }
     return llm_client.call_and_record(
-        model, SYSTEM_PROMPT, payload, DayPlanDraft, ARRANGE_TIMEOUT, request
+        model, system, payload, DayPlanDraft, ARRANGE_TIMEOUT, request
     )

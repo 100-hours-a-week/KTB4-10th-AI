@@ -1,7 +1,7 @@
 """
 src/server/adapter.py
 
-백엔드 말 ↔ v0 말. 번역만 한다. 계약서는 docs/backend/backend-AI-API.md.
+백엔드 말 ↔ 엔진 말. 번역만 한다. 계약서는 docs/backend/backend-AI-API.md.
 
 따로 둔 이유: 막혔을 때 원인이 번역인지 그래프인지 바로 갈린다.
 """
@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from src import dates
 from src.engine import data
 from src.engine.data import DataError
-from src.models import Candidate, Itinerary, TripRequest
+from src.models import Candidate, Itinerary, PlanItem, TripRequest
 from src.output import book_html
 
 MAX_DAYS = 7  # 계약 2장
@@ -22,6 +22,7 @@ MAX_DAYS = 7  # 계약 2장
 MAX_CONTENTS = 1000
 MAX_TITLE = 15  # 계약 7장. 재생성 요청의 title 도 같은 상한
 MAX_FEEDBACK = 200  # 재생성 피드백 (설계 명세서 AI-rest-api.xlsx)
+MAX_USER_REQUEST = 200  # 생성 요구사항. 재생성 피드백과 같은 상한
 MIN_PEOPLE = 1
 MAX_PEOPLE = 10
 
@@ -56,8 +57,8 @@ def to_trip_request(payload: dict) -> TripRequest:
     if not region.get("city"):
         raise InputError("invalid_request", "region.city 가 없습니다")
 
-    # 중분류와 여행스타일을 코드로 변환
     detail_codes, travel_styles = _to_preference_codes(payload.get("preferences"))
+    user_request = _to_user_request(payload)
 
     try:
         trip = TripRequest(
@@ -66,10 +67,12 @@ def to_trip_request(payload: dict) -> TripRequest:
             start_date=payload.get("start_date"),
             end_date=payload.get("end_date"),
             companion=payload.get("companion"),
-            # 계약 필수다. 기본값을 두면 빠진 요청이 조용히 1명으로 짜인다
+            # 계약 필수다. 없으면 None 을 그대로 넘겨 검증에서 거절한다 —
+            # 모델의 기본값 1 은 tools·tests 가 짧게 만들 때 쓴다
             people_count=payload.get("people_count"),
             detail_codes=detail_codes,
             travel_styles=travel_styles,
+            user_request=user_request,
         )
     except ValidationError as exc:
         raise InputError("invalid_request", str(exc)) from exc
@@ -79,7 +82,7 @@ def to_trip_request(payload: dict) -> TripRequest:
             "invalid_request", f"people_count 는 {MIN_PEOPLE}~{MAX_PEOPLE} 입니다"
         )
 
-    _check_dates(trip)  # 날짜 형식과 기간 체크
+    _check_dates(trip)
 
     try:
         data.find_region_codes(trip.province, trip.city)
@@ -89,8 +92,23 @@ def to_trip_request(payload: dict) -> TripRequest:
     return trip
 
 
+def _to_user_request(payload: dict) -> str | None:
+    """선택 칸이다. 없거나 공백뿐이면 요구사항이 없는 요청으로 본다."""
+    value = payload.get("user_request")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InputError("invalid_request", "user_request 는 문자열입니다")
+    text = value.strip()
+    if len(text) > MAX_USER_REQUEST:
+        raise InputError(
+            "invalid_request", f"user_request 가 {MAX_USER_REQUEST}자를 넘습니다"
+        )
+    return text or None
+
+
 def _check_dates(trip: TripRequest) -> None:
-    """날짜 형식은 우리 것(YY.MM.DD)으로 맞추기로 했다."""
+    """형식은 _date 가 보고, 여기서는 순서와 길이(최대 MAX_DAYS 일)를 본다."""
     start = _date(trip.start_date)
     end = _date(trip.end_date)
 
@@ -138,14 +156,14 @@ def _to_preference_codes(preferences: object) -> tuple[list[str], list[str]]:
     detail_codes: list[str] = []
     for labels in mid.values():
         for label in labels if isinstance(labels, list) else []:
-            detail_codes.append(_code(label, "DETAIL"))  # 코드로 변환
+            detail_codes.append(_code(label, "DETAIL"))
 
     if not detail_codes:
         raise InputError("invalid_preference_mapping", "고른 중분류가 없습니다")
 
     travel_styles = [
         _code(label, "TRAVEL_STYLE") for label in preferences.get("travel_style") or []
-    ]  # 코드로 변환
+    ]
 
     return detail_codes, travel_styles
 
@@ -183,6 +201,19 @@ def to_feedback(payload: dict) -> tuple[str, str | None]:
     return feedback, title
 
 
+def to_previous_plan(items: object) -> list[PlanItem]:
+    """
+    MQ 재생성 메시지의 previous_plan. BE 가 저장한 지금 일정이다 (BE #331 문서).
+    HTTP 재생성은 원래 작업에서 되돌리므로(nodes.plan_from_itinerary) 이 칸을 받지 않는다.
+    """
+    if not isinstance(items, list) or not items:
+        raise InputError("invalid_request", "previous_plan 이 비었습니다")
+    try:
+        return [PlanItem.model_validate(item) for item in items]
+    except ValidationError as exc:
+        raise InputError("invalid_request", f"previous_plan 형식: {exc}") from exc
+
+
 def to_candidates(contents: object) -> tuple[list[Candidate], list[Candidate]]:
     """
     백엔드가 보낸 그 지역의 후보를 장소와 행사로 가른다 (계약 2장).
@@ -192,7 +223,7 @@ def to_candidates(contents: object) -> tuple[list[Candidate], list[Candidate]]:
     """
     if not isinstance(contents, list) or not contents:
         raise InputError("invalid_request", "contents 가 비었습니다")
-    if len(contents) > MAX_CONTENTS:  # 최대 후보 개수 이상인지 체크
+    if len(contents) > MAX_CONTENTS:
         raise InputError("invalid_request", f"contents 는 최대 {MAX_CONTENTS}개입니다")
 
     places: list[Candidate] = []
